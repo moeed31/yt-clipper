@@ -2,7 +2,7 @@ name: Daily English & Viral Twitch Clips Automator
 
 on:
   schedule:
-    # Daily at 16:00 UTC (9:00 PM PKT) — 3h after tournament workflow, avoids YT throttling
+    # Daily at 16:00 UTC (9:00 PM PKT)
     - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
@@ -26,7 +26,7 @@ on:
         default: '1500'
         type: string
       viral_override_views:
-        description: 'Minimum views to allow non-English viral clips (auto-translated)'
+        description: 'Minimum views to allow non-English viral clips'
         required: false
         default: '100000'
         type: string
@@ -96,10 +96,10 @@ jobs:
           PYTHONUNBUFFERED: '1'
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
-          CLIPS_COUNT: ${{ inputs.clips_count || '1' }}
-          TWITCH_GAMES: ${{ inputs.twitch_games || 'VALORANT,Counter-Strike,Apex Legends,Call of Duty: Warzone' }}
-          MIN_CLIP_VIEWS: ${{ inputs.min_clip_views || '1500' }}
-          VIRAL_OVERRIDE_VIEWS: ${{ inputs.viral_override_views || '100000' }}
+          CLIPS_COUNT: "${{ inputs.clips_count || '1' }}"
+          TWITCH_GAMES: "${{ inputs.twitch_games || 'VALORANT,Counter-Strike,Apex Legends,Call of Duty: Warzone' }}"
+          MIN_CLIP_VIEWS: "${{ inputs.min_clip_views || '1500' }}"
+          VIRAL_OVERRIDE_VIEWS: "${{ inputs.viral_override_views || '100000' }}"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
           TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
@@ -133,7 +133,7 @@ jobs:
           fi
 
           if [ -f /tmp/local_playlists.json ]; then
-            python3 - <<'EOF'
+            python3 -c '
           import json, pathlib
           m = {}
           for f in ("playlists.json", "/tmp/local_playlists.json"):
@@ -146,7 +146,7 @@ jobs:
                   except Exception:
                       pass
           pathlib.Path("playlists.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-          EOF
+          '
           fi
 
           if [ -d ig_stage ]; then
