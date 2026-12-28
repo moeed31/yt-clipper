@@ -50,11 +50,10 @@ META_GRAPH_VERSION = os.environ.get("META_GRAPH_VERSION", "v27.0").strip() or "v
 GEMINI_PREFERRED_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small").strip() or "small"
 CLIPS_COUNT = max(1, min(3, env_int("CLIPS_COUNT", 1)))
-MIN_CLIP_VIEWS = env_int("MIN_CLIP_VIEWS", 1500)
+MIN_CLIP_VIEWS = env_int("MIN_CLIP_VIEWS", 300)
 VIRAL_OVERRIDE_VIEWS = env_int("VIRAL_OVERRIDE_VIEWS", 100000)
 IG_STAGE_BRANCH = "ig-stage-tmp"
 
-# Focused tactical/FPS gaming categories keep channel audience cohesive (override via TWITCH_GAMES env var)
 DEFAULT_TWITCH_GAMES = [
     "VALORANT",
     "Counter-Strike",
@@ -251,6 +250,23 @@ def prepare_ass_fonts_dir() -> Optional[Path]:
     return None
 
 
+def prepare_video_logo(max_box: int = 140, opacity: float = 0.85) -> Optional[Path]:
+    """Pre-scales and applies alpha opacity to logo.png ONCE so FFmpeg never re-processes it per frame."""
+    if not LOGO_PATH.exists():
+        return None
+    out_png = WORK_DIR / "logo_9x16_prepped.png"
+    try:
+        logo = Image.open(LOGO_PATH).convert("RGBA")
+        logo.thumbnail((max_box, max_box), Image.Resampling.LANCZOS)
+        r, g, b, a = logo.split()
+        a = a.point(lambda p: int(p * opacity))
+        Image.merge("RGBA", (r, g, b, a)).save(out_png, "PNG")
+        return out_png
+    except Exception as exc:
+        log.warning("Logo pre-scaling skipped: %s", exc)
+        return None
+
+
 def get_video_duration(video_path: Path) -> float:
     out = subprocess.check_output(
         [
@@ -382,27 +398,30 @@ def call_gemini_structured(
 
 
 # ==============================================================================
-# 3. TWITCH DISCOVERY (OFFICIAL HELIX API + PARAMETERIZED GQL FALLBACK)
+# 3. TWITCH DISCOVERY (OFFICIAL HELIX API + SELF-HEALING PARAMETERIZED GQL)
 # ==============================================================================
-def is_eligible_clip(title: str, views: int, dur: float, lang: str) -> bool:
-    if not (12.0 <= dur <= 59.0):
-        return False
+def check_clip_eligibility(
+    title: str, views: int, dur: float, lang: str, min_views: int
+) -> tuple[bool, str]:
+    if not (10.0 <= dur <= 60.5):
+        return False, "dur"
     if UNSAFE_TITLE_RE.search(title or ""):
-        return False
-    if views < MIN_CLIP_VIEWS:
-        return False
+        return False, "nsfw"
+    if views < min_views:
+        return False, "views"
 
     lang_norm = (lang or "").strip().lower()
     is_en_meta = (not lang_norm) or lang_norm.startswith("en")
     is_en_title = is_mostly_english_text(title)
 
-    # Strict English-first unless clip is genuinely viral (>= VIRAL_OVERRIDE_VIEWS)
     if (is_en_meta and is_en_title) or views >= VIRAL_OVERRIDE_VIEWS:
-        return True
-    return False
+        return True, "ok"
+    return False, "lang"
 
 
-def fetch_clips_via_helix(games: list[str], processed: set[str], pool_size: int) -> list[dict[str, Any]]:
+def fetch_clips_via_helix(
+    games: list[str], processed: set[str], pool_size: int, days_back: int, min_views: int
+) -> list[dict[str, Any]]:
     client_id = os.environ.get("TWITCH_CLIENT_ID", "").strip()
     client_secret = os.environ.get("TWITCH_CLIENT_SECRET", "").strip()
     if not (client_id and client_secret):
@@ -421,9 +440,10 @@ def fetch_clips_via_helix(games: list[str], processed: set[str], pool_size: int)
             return []
 
         headers = {"Client-ID": client_id, "Authorization": f"Bearer {access_token}"}
-        started_at = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        started_at = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
         candidates: list[dict[str, Any]] = []
         seen_slugs: set[str] = set(processed)
+        stats = {"raw": 0, "dup": 0, "dur": 0, "nsfw": 0, "views": 0, "lang": 0, "ok": 0}
 
         for game_name in games:
             g_resp = HTTP.get("https://api.twitch.tv/helix/games", headers=headers, params={"name": game_name}, timeout=15)
@@ -436,12 +456,14 @@ def fetch_clips_via_helix(games: list[str], processed: set[str], pool_size: int)
             c_resp = HTTP.get(
                 "https://api.twitch.tv/helix/clips",
                 headers=headers,
-                params={"game_id": game_id, "started_at": started_at, "first": 25},
+                params={"game_id": game_id, "started_at": started_at, "first": 50},
                 timeout=20,
             )
             for item in c_resp.json().get("data") or []:
+                stats["raw"] += 1
                 cid = item.get("id")
                 if not cid or cid in seen_slugs:
+                    stats["dup"] += 1
                     continue
                 views = int(item.get("view_count") or 0)
                 dur = float(item.get("duration") or 30.0)
@@ -449,7 +471,9 @@ def fetch_clips_via_helix(games: list[str], processed: set[str], pool_size: int)
                 lang = str(item.get("language") or "")
                 streamer = (item.get("broadcaster_name") or "Twitch").strip()
 
-                if not is_eligible_clip(title, views, dur, lang):
+                ok, reason = check_clip_eligibility(title, views, dur, lang, min_views)
+                stats[reason] += 1
+                if not ok:
                     continue
                 seen_slugs.add(cid)
                 candidates.append({
@@ -473,87 +497,139 @@ def fetch_clips_via_helix(games: list[str], processed: set[str], pool_size: int)
                 selected.append(c)
                 if len(selected) >= pool_size:
                     break
-        log.info("Twitch Helix API found %d eligible English/viral clips.", len(selected))
+        log.info(
+            "Helix (%dd, min_views=%d): raw=%d dup=%d dur=%d views=%d lang=%d nsfw=%d -> kept=%d",
+            days_back, min_views, stats["raw"], stats["dup"], stats["dur"],
+            stats["views"], stats["lang"], stats["nsfw"], len(selected),
+        )
         return selected
     except Exception as exc:
         log.warning("Twitch Helix API error (%s); falling back to parameterized GQL.", exc)
         return []
 
 
-def fetch_clips_via_gql(games: list[str], processed: set[str], pool_size: int) -> list[dict[str, Any]]:
+def fetch_clips_via_gql(
+    games: list[str], processed: set[str], pool_size: int, period: str, min_views: int
+) -> list[dict[str, Any]]:
     headers = {
         "Client-ID": "kimne78kx3ncx6brgo4mv6wki5h1ko",
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0",
     }
 
-    primary_query = """
-    query GetGameClips($gameName: String!, $first: Int!) {
-      game(name: $gameName) {
-        clips(first: $first, criteria: { period: LAST_DAY }) {
-          edges {
-            node {
+    en_filter_query = f"""
+    query GetEnglishGameClips($gameName: String!, $first: Int!) {{
+      game(name: $gameName) {{
+        clips(first: $first, criteria: {{ filter: {period}, languages: [EN] }}) {{
+          edges {{
+            node {{
               slug
               title
               viewCount
               durationSeconds
               url
               language
-              broadcaster {
+              broadcaster {{
                 displayName
-              }
-            }
-          }
-        }
-      }
-    }
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
     """
-    fallback_query = """
-    query GetGameClipsFallback($gameName: String!, $first: Int!) {
-      game(name: $gameName) {
-        clips(first: $first, criteria: { period: LAST_DAY }) {
-          edges {
-            node {
+
+    global_query = f"""
+    query GetGlobalGameClips($gameName: String!, $first: Int!) {{
+      game(name: $gameName) {{
+        clips(first: $first, criteria: {{ period: {period} }}) {{
+          edges {{
+            node {{
               slug
               title
               viewCount
               durationSeconds
               url
-              broadcaster {
+              language
+              broadcaster {{
                 displayName
-              }
-            }
-          }
-        }
-      }
-    }
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+    """
+
+    minimal_query = f"""
+    query GetMinimalGameClips($gameName: String!, $first: Int!) {{
+      game(name: $gameName) {{
+        clips(first: $first, criteria: {{ period: {period} }}) {{
+          edges {{
+            node {{
+              slug
+              title
+              viewCount
+              durationSeconds
+              url
+              broadcaster {{
+                displayName
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
     """
 
     candidates: list[dict[str, Any]] = []
     seen_slugs: set[str] = set(processed)
+    stats = {"raw": 0, "dup": 0, "dur": 0, "nsfw": 0, "views": 0, "lang": 0, "ok": 0}
 
     for game_name in games:
-        edges = []
-        for q in (primary_query, fallback_query):
+        collected_edges: list[dict[str, Any]] = []
+
+        # 1. Server-side English filter pulls English clips directly
+        try:
+            p_en = HTTP.post(
+                "https://gql.twitch.tv/gql",
+                headers=headers,
+                json={"query": en_filter_query, "variables": {"gameName": game_name, "first": 40}},
+                timeout=20,
+            ).json()
+            if not p_en.get("errors"):
+                collected_edges.extend(
+                    (((p_en.get("data") or {}).get("game") or {}).get("clips") or {}).get("edges") or []
+                )
+        except Exception as exc:
+            log.warning("Twitch GQL EN-filter error for '%s': %s", game_name, exc)
+
+        # 2. Global scan catches 100k+ viral non-English clips & acts as schema fallback
+        for q_name, q_body in (("global", global_query), ("minimal", minimal_query)):
             try:
-                resp = HTTP.post(
+                p_gl = HTTP.post(
                     "https://gql.twitch.tv/gql",
                     headers=headers,
-                    json={"query": q, "variables": {"gameName": game_name, "first": 25}},
+                    json={"query": q_body, "variables": {"gameName": game_name, "first": 50}},
                     timeout=20,
-                )
-                payload = resp.json()
-                if payload.get("errors") and q == primary_query:
+                ).json()
+                if p_gl.get("errors"):
+                    if q_name == "minimal":
+                        log.warning("Twitch GQL error for '%s' (%s): %s", game_name, period, p_gl.get("errors"))
                     continue
-                edges = (((payload.get("data") or {}).get("game") or {}).get("clips") or {}).get("edges") or []
+                collected_edges.extend(
+                    (((p_gl.get("data") or {}).get("game") or {}).get("clips") or {}).get("edges") or []
+                )
                 break
             except Exception as exc:
-                log.warning("Twitch GQL query error for '%s': %s", game_name, exc)
+                log.warning("Twitch GQL %s exception for '%s': %s", q_name, game_name, exc)
 
-        for edge in edges:
+        for edge in collected_edges:
+            stats["raw"] += 1
             node = edge.get("node") or {}
             slug = node.get("slug")
             if not slug or slug in seen_slugs:
+                stats["dup"] += 1
                 continue
             views = int(node.get("viewCount") or 0)
             dur = float(node.get("durationSeconds") or 30.0)
@@ -561,7 +637,9 @@ def fetch_clips_via_gql(games: list[str], processed: set[str], pool_size: int) -
             lang = str(node.get("language") or "")
             streamer = ((node.get("broadcaster") or {}).get("displayName") or "Twitch").strip()
 
-            if not is_eligible_clip(title, views, dur, lang):
+            ok, reason = check_clip_eligibility(title, views, dur, lang, min_views)
+            stats[reason] += 1
+            if not ok:
                 continue
             seen_slugs.add(slug)
             candidates.append({
@@ -585,16 +663,29 @@ def fetch_clips_via_gql(games: list[str], processed: set[str], pool_size: int) -
             selected.append(c)
             if len(selected) >= pool_size:
                 break
-    log.info("Twitch GQL found %d eligible English/viral clips across %s.", len(selected), ", ".join(games))
+
+    log.info(
+        "GQL (%s, min_views=%d): raw=%d dup=%d dur=%d views=%d lang=%d nsfw=%d -> kept=%d",
+        period, min_views, stats["raw"], stats["dup"], stats["dur"],
+        stats["views"], stats["lang"], stats["nsfw"], len(selected),
+    )
     return selected
 
 
 def fetch_trending_twitch_clips(processed: set[str], pool_size: int = 8) -> list[dict[str, Any]]:
     games = get_target_games()
-    clips = fetch_clips_via_helix(games, processed, pool_size)
-    if clips:
-        return clips
-    return fetch_clips_via_gql(games, processed, pool_size)
+    tiers = [
+        ("LAST_DAY", 1, MIN_CLIP_VIEWS),
+        ("LAST_WEEK", 7, MIN_CLIP_VIEWS),
+        ("LAST_WEEK", 7, min(200, MIN_CLIP_VIEWS)),
+    ]
+    for period, days_back, min_views in tiers:
+        clips = fetch_clips_via_helix(games, processed, pool_size, days_back, min_views)
+        if not clips:
+            clips = fetch_clips_via_gql(games, processed, pool_size, period, min_views)
+        if clips:
+            return clips
+    return []
 
 
 def download_clip(clip: dict[str, Any], index: int) -> Optional[Path]:
@@ -615,7 +706,7 @@ def download_clip(clip: dict[str, Any], index: int) -> Optional[Path]:
 
 
 # ==============================================================================
-# 4. SMART FRAME SCORING, VERTICAL REEL THUMBNAIL & 9:16 RENDER ENGINE
+# 4. SMART FRAME SCORING, VERTICAL REEL COVER & HIGH-SPEED 9:16 RENDER ENGINE
 # ==============================================================================
 def extract_best_frame(video_path: Path, clip_dur: float, out_jpg: Path) -> Image.Image:
     sample_times = [round(max(0.5, clip_dur * f), 2) for f in (0.18, 0.36, 0.54, 0.72, 0.86)]
@@ -698,11 +789,9 @@ def generate_vertical_reel_thumbnail(
     overlay = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Neon accent rails around gameplay window
     draw.rectangle([0, fg_y - 6, 1080, fg_y], fill=BRAND_ACCENT_RGB + (255,))
     draw.rectangle([0, fg_y + 608, 1080, fg_y + 614], fill=BRAND_ACCENT_RGB + (255,))
 
-    # Streamer + Game badge inside IG 3:4/1:1 grid safe area
     streamer_clean = sanitize_for_render(clip_meta["streamer"], max_len=18).upper() or "TWITCH"
     game_clean = sanitize_for_render(clip_meta["game"], max_len=20).upper()
     top_pill = f"@{streamer_clean} | {game_clean}"
@@ -713,7 +802,6 @@ def generate_vertical_reel_thumbnail(
     draw.rounded_rectangle([px, 386, px + pw, 446], radius=10, fill=BRAND_TWITCH_RGB + (255,))
     draw.text((px + 24, 398), pill_lines[0], font=f_pill, fill=BRAND_WHITE_RGB + (255,))
 
-    # High-CTR yellow shock badge above gameplay
     clean_shock = sanitize_for_render(shock_tag, max_len=18).upper() or "VIRAL CLIP"
     f_shock, shock_lines, _ = fit_wrapped_text(draw, clean_shock, max_width=640, start_size=46, min_size=30, max_lines=1)
     sb = draw.textbbox((0, 0), shock_lines[0], font=f_shock)
@@ -722,7 +810,6 @@ def generate_vertical_reel_thumbnail(
     draw.rounded_rectangle([bx, 470, bx + bw, 558], radius=16, fill=BRAND_YELLOW_RGB + (255,), outline=(0, 0, 0, 255), width=5)
     draw.text((bx + 28, 490), shock_lines[0], font=f_shock, fill=BRAND_DARK_RGB + (255,))
 
-    # Bold 2-line headline directly under gameplay frame (guaranteed zero missing-glyph boxes)
     f_hook, hook_lines, hook_step = fit_wrapped_text(draw, headline.upper(), max_width=940, start_size=76, min_size=44, max_lines=2)
     cur_y = 1315
     for ln in hook_lines:
@@ -914,10 +1001,6 @@ def build_hormozi_ass_events(word_chunks: list[dict[str, Any]], clip_dur: float)
 def transcribe_and_verify_language(
     raw_mp4: Path, clip_dur: float, clip_meta: dict[str, Any], whisper_model: WhisperModel
 ) -> tuple[bool, str, list[dict[str, Any]]]:
-    """
-    Transcribes audio with exact word timestamps and verifies English-first policy.
-    Returns (should_keep, detected_lang, word_chunks).
-    """
     if not has_audio_stream(raw_mp4):
         return True, "en", []
 
@@ -941,7 +1024,6 @@ def transcribe_and_verify_language(
         detected_lang = str(getattr(info, "language", "en") or "en").lower()
         lang_prob = float(getattr(info, "language_probability", 1.0) or 1.0)
 
-        # Enforce English-only unless clip hits the viral override view count
         if detected_lang != "en" and lang_prob >= 0.75 and clip_meta["views"] < VIRAL_OVERRIDE_VIEWS:
             log.info(
                 "Skipping non-English clip '%s' (detected=%s prob=%.2f, %d views < %d viral override).",
@@ -999,15 +1081,22 @@ def render_vertical_short(
     clip_meta: dict[str, Any],
     word_chunks: list[dict[str, Any]],
     seo_meta: dict[str, Any],
+    prepped_logo: Optional[Path],
     out_mp4: Path,
 ) -> Path:
+    """
+    Ultra-fast 9:16 renderer (~15-25s on GitHub Actions CPU):
+    - Drops 60fps -> 30fps FIRST via fps=30 before splitting background/foreground.
+    - Blurs background at 180x320 (36x fewer pixels) then bilinear-scales to 1080x1920.
+    - Overlays pre-scaled transparent logo PNG prepared once with Pillow.
+    """
+    t0 = time.monotonic()
     ass_file = WORK_DIR / "subtitles.ass"
     clean_streamer = sanitize_for_render(clip_meta["streamer"], max_len=20).upper() or "TWITCH"
     clean_game = sanitize_for_render(clip_meta["game"], max_len=22).upper()
     clean_banner = wrap_ass_text(seo_meta["banner_hook"], max_chars_per_line=24, max_lines=2)
     cta_start = max(3.0, clip_dur - 2.8)
 
-    # Pure ASCII overlay strings -> zero missing-character boxes in libass
     ass_header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -1034,38 +1123,50 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     local_fonts = prepare_ass_fonts_dir()
     ass_filter = "ass=subtitles.ass:fontsdir=fonts" if local_fonts else "ass=subtitles.ass"
+    has_logo = bool(prepped_logo and prepped_logo.exists())
 
-    cmd = ["ffmpeg", "-y", "-t", str(clip_dur), "-i", str(raw_mp4)]
-    if LOGO_PATH.exists():
-        cmd.extend(["-i", str(LOGO_PATH)])
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-t", str(clip_dur), "-i", str(raw_mp4)]
+
+    base_graph = (
+        "[0:v]fps=30,split=2[vbg][vfg];"
+        "[vbg]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,"
+        "boxblur=8:2,eq=brightness=-0.18:saturation=1.22,"
+        "scale=1080:1920:flags=bilinear[bg];"
+        "[vfg]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,{ass_filter}"
+    )
+
+    if has_logo:
+        cmd.extend(["-i", str(prepped_logo)])
         vf_complex = (
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-            "boxblur=30:6,eq=brightness=-0.18:saturation=1.22[bg];"
-            "[0:v]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{ass_filter}[subbed];"
-            "[1:v]scale=140:140:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=0.85[logo];"
-            "[subbed][logo]overlay=W-w-35:45,format=yuv420p[vout]"
+            f"{base_graph}[subbed];"
+            "[subbed][1:v]overlay=W-w-35:45:shortest=0:eof_action=repeat,format=yuv420p[vout]"
         )
     else:
-        vf_complex = (
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-            "boxblur=30:6,eq=brightness=-0.18:saturation=1.22[bg];"
-            "[0:v]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{ass_filter},format=yuv420p[vout]"
-        )
+        vf_complex = f"{base_graph},format=yuv420p[vout]"
 
     cmd.extend(["-filter_complex", vf_complex, "-map", "[vout]"])
     if has_audio_stream(raw_mp4):
         cmd.extend(["-map", "0:a:0", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"])
 
     cmd.extend([
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+        "-t", str(clip_dur),
+        "-c:v", "libx264", "-preset", "superfast", "-crf", "24",
         "-maxrate", "3500k", "-bufsize", "7000k",
         "-r", "30", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "0",
         str(out_mp4),
     ])
-    subprocess.run(cmd, cwd=str(WORK_DIR), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, check=True)
-    log.info("Rendered 9:16 Twitch Short: %s (%.1f MB | %.1fs)", out_mp4.name, out_mp4.stat().st_size / (1024 * 1024), clip_dur)
+
+    proc = subprocess.run(
+        cmd, cwd=str(WORK_DIR), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg 9:16 render failed: {(proc.stderr or '').strip()[-400:]}")
+
+    log.info(
+        "Rendered 9:16 Twitch Short in %.1fs: %s (%.1f MB | %.1fs)",
+        time.monotonic() - t0, out_mp4.name, out_mp4.stat().st_size / (1024 * 1024), clip_dur,
+    )
     return out_mp4
 
 
@@ -1415,6 +1516,7 @@ def main() -> None:
         gemini_client, active_model = init_gemini()
         youtube = get_youtube_client()
         playlist_id = ensure_twitch_shorts_playlist(youtube)
+        prepped_logo = prepare_video_logo(max_box=140, opacity=0.85)
         yt_quota_hit = False
 
         log.info("Loading faster-whisper '%s' (cpu/int8)...", WHISPER_MODEL_SIZE)
@@ -1448,7 +1550,6 @@ def main() -> None:
                     raw_mp4, clip_dur, clip_meta, whisper_model
                 )
                 if not keep:
-                    # Record skipped low-view foreign clip so we never waste time re-downloading it
                     mark_clip_processed(clip_meta["id"])
                     continue
 
@@ -1460,7 +1561,7 @@ def main() -> None:
                 final_short = WORK_DIR / f"twitch_short_{unique_stamp}_{published_clips + 1}.mp4"
                 cover_jpg = WORK_DIR / f"twitch_cover_{unique_stamp}_{published_clips + 1}.jpg"
 
-                render_vertical_short(raw_mp4, clip_dur, clip_meta, word_chunks, seo_meta, final_short)
+                render_vertical_short(raw_mp4, clip_dur, clip_meta, word_chunks, seo_meta, prepped_logo, final_short)
                 generate_vertical_reel_thumbnail(
                     raw_mp4=raw_mp4,
                     clip_dur=clip_dur,
