@@ -1,9 +1,36 @@
-name: Weekly Top Twitch Clips Compilation
+name: Weekly English & Viral Twitch Clips Compilation
 
 on:
   schedule:
-    - cron: '0 12 * * SUN' # Runs automatically every Sunday at 12:00 PM UTC (5:00 PM PKT)
+    # Every Sunday at 12:00 UTC (5:00 PM PKT) — 4h ahead of daily Twitch clips
+    - cron: '0 12 * * 0'
   workflow_dispatch:
+    inputs:
+      clips_count:
+        description: 'Number of clips to stitch into the 16:9 compilation'
+        required: false
+        default: '8'
+        type: choice
+        options:
+          - '5'
+          - '8'
+          - '10'
+          - '12'
+      twitch_games:
+        description: 'Comma-separated Twitch game categories'
+        required: false
+        default: 'VALORANT,Counter-Strike,Apex Legends,Call of Duty: Warzone'
+        type: string
+      min_clip_views:
+        description: 'Minimum views for English weekly clips'
+        required: false
+        default: '2500'
+        type: string
+      viral_override_views:
+        description: 'Minimum views to allow non-English viral clips (English SEO translated)'
+        required: false
+        default: '100000'
+        type: string
 
 concurrency:
   group: repo-git-sync
@@ -12,34 +39,48 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  GEMINI_MODEL: 'gemini-3.5-flash-lite'
+  META_GRAPH_VERSION: 'v27.0'
+
 jobs:
   publish_weekly_compilation:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout Repository (Shallow)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
+      - name: Cache Pip Downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-twitch-weekly-py311-${{ runner.os }}-v2
+          restore-keys: |
+            pip-twitch-weekly-py311-${{ runner.os }}-
+
       - name: Install FFmpeg & Fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-liberation fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-liberation fonts-dejavu-core
 
-      - name: Configure Git for State Tracking
+      - name: Configure Git for State Sync
         run: |
           git config --local user.email "actions@github.com"
           git config --local user.name "Esports Automator Bot"
 
       - name: Install Python Packages
         run: |
-          pip install --upgrade pip
-          pip install "yt-dlp[default,curl-cffi]" requests pillow google-genai
+          python3 -m pip install --upgrade pip
+          pip install "yt-dlp[default,curl-cffi]" requests urllib3 numpy pillow google-genai
           pip install google-api-python-client google-auth-oauthlib google-auth-httplib2
 
       - name: Run Weekly Compilation Pipeline
@@ -47,7 +88,13 @@ jobs:
           PYTHONUNBUFFERED: '1'
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
+          CLIPS_COUNT: ${{ inputs.clips_count || '8' }}
+          TWITCH_GAMES: ${{ inputs.twitch_games || 'VALORANT,Counter-Strike,Apex Legends,Call of Duty: Warzone' }}
+          MIN_CLIP_VIEWS: ${{ inputs.min_clip_views || '2500' }}
+          VIRAL_OVERRIDE_VIEWS: ${{ inputs.viral_override_views || '100000' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
@@ -56,15 +103,48 @@ jobs:
         run: |
           python3 twitch_weekly_compilation.py
 
-      - name: Commit Processed Compilation Records & Playlists
+      - name: Clean Up & Commit State Safely
         if: always()
         run: |
-          rm -rf ig_stage/
-          git add -A ig_stage/ processed_compilation_clips.txt playlists.json 2>/dev/null || true
+          rm -rf work_weekly/
+
+          [ -f processed_compilation_clips.txt ] && cp processed_compilation_clips.txt /tmp/local_comp_clips.txt
+          [ -f playlists.json ] && cp playlists.json /tmp/local_playlists.json
+
+          git checkout -- processed_compilation_clips.txt playlists.json 2>/dev/null || true
+          git pull --rebase origin "${GITHUB_REF_NAME}" || (git rebase --abort 2>/dev/null || true; git fetch origin "${GITHUB_REF_NAME}" && git reset --hard "origin/${GITHUB_REF_NAME}")
+
+          if [ -f /tmp/local_comp_clips.txt ]; then
+            touch processed_compilation_clips.txt
+            cat processed_compilation_clips.txt /tmp/local_comp_clips.txt | awk 'NF && !seen[$0]++' > /tmp/merged_comp_clips.txt
+            mv /tmp/merged_comp_clips.txt processed_compilation_clips.txt
+          fi
+
+          if [ -f /tmp/local_playlists.json ]; then
+            python3 - <<'EOF'
+          import json, pathlib
+          m = {}
+          for f in ("playlists.json", "/tmp/local_playlists.json"):
+              p = pathlib.Path(f)
+              if p.exists():
+                  try:
+                      d = json.loads(p.read_text(encoding="utf-8") or "{}")
+                      if isinstance(d, dict):
+                          m.update({k: v for k, v in d.items() if v})
+                  except Exception:
+                      pass
+          pathlib.Path("playlists.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          EOF
+          fi
+
+          git add processed_compilation_clips.txt playlists.json 2>/dev/null || true
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update processed compilation records [skip ci]"
-            for i in 1 2 3; do
-              git pull --rebase -X ours origin ${{ github.ref_name }} && git push origin HEAD:${{ github.ref_name }} && break
+            git commit -m "chore: update processed compilation records and playlists [skip ci]"
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                break
+              fi
               sleep 5
+              git pull --rebase origin "${GITHUB_REF_NAME}" || true
             done
           fi
